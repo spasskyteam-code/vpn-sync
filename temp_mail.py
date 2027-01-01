@@ -1,5 +1,6 @@
 import re
 import time
+import html as html_lib
 import httpx
 
 
@@ -29,8 +30,9 @@ class MailTM:
         self.sid_token = data["sid_token"]
         return self.email
 
-    def wait_code(self, timeout=180, poll=5) -> str:
+    def _iter_messages(self, timeout=180, poll=5):
         deadline = time.time() + timeout
+        seen_ids = set()
         while time.time() < deadline:
             try:
                 r = self.client.get(
@@ -43,7 +45,11 @@ class MailTM:
                     subject = (m.get("mail_subject") or "").lower()
                     if "welcome" in subject:
                         continue
-                    mail_id = m.get("mail_id")
+                    mail_id = str(m.get("mail_id") or "")
+                    if not mail_id or mail_id in seen_ids:
+                        continue
+                    seen_ids.add(mail_id)
+
                     r2 = self.client.get(
                         self.API,
                         params={
@@ -53,15 +59,35 @@ class MailTM:
                         },
                     )
                     r2.raise_for_status()
-                    body = r2.json().get("mail_body", "") or ""
-                    text = re.sub(r"<[^>]+>", " ", body)
-                    match = re.search(r"(?<!\d)(\d{4,6})(?!\d)", text)
-                    if match:
-                        return match.group(1)
+                    payload = r2.json()
+                    body = payload.get("mail_body", "") or ""
+                    text = html_lib.unescape(re.sub(r"<[^>]+>", " ", body))
+                    yield body, text
             except Exception:
                 pass
             time.sleep(poll)
+
+    def wait_code(self, timeout=180, poll=5) -> str:
+        for _body, text in self._iter_messages(timeout=timeout, poll=poll):
+            match = re.search(r"(?<!\d)(\d{4,6})(?!\d)", text)
+            if match:
+                return match.group(1)
         raise TimeoutError("Код не пришёл с почты Guerrilla")
+
+    def wait_link(
+        self,
+        pattern=r"https?://app\.gayka\.me/verify-email\?token=[A-Za-z0-9_\-]+",
+        timeout=180,
+        poll=5,
+    ):
+        regex = re.compile(pattern)
+        for body, text in self._iter_messages(timeout=timeout, poll=poll):
+            raw = html_lib.unescape(body.replace("\\/", "/"))
+            for blob in (raw, text):
+                match = regex.search(blob)
+                if match:
+                    return match.group(0)
+        return None
 
     def close(self):
         self.client.close()
