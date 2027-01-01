@@ -19,6 +19,7 @@ SUBS_DIR.mkdir(parents=True, exist_ok=True)
 
 FORCE_REFRESH = os.getenv("FORCE_REFRESH", "false").lower() in ("1", "true", "yes")
 TEMP_MAIL_BACKEND = os.getenv("TEMP_MAIL_BACKEND", "mailtm").strip().lower()
+GAYKA_ENABLED = os.getenv("GAYKA_ENABLED", "false").lower() in ("1", "true", "yes")
 ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 
 
@@ -28,7 +29,12 @@ def _is_uzel_payload_alive(raw_text: str) -> bool:
         return False
 
     compact = re.sub(r"\s+", "", text.lower())
-    if '"isactive":false' in compact or '"userstatus":"expired"' in compact:
+    if (
+        '"isactive":false' in compact
+        or '"userstatus":"expired"' in compact
+        or '"daysleft":0' in compact
+        or "expired" in compact and "vless://" not in compact
+    ):
         return False
 
     try:
@@ -47,8 +53,7 @@ def _is_uzel_payload_alive(raw_text: str) -> bool:
                 if not links or all(ZERO_UUID in str(x) for x in links):
                     return False
     except Exception:
-        if "expired" in compact and "vless://" not in compact:
-            return False
+        pass
 
     return True
 
@@ -69,8 +74,24 @@ def check_sub_alive(name: str, path: Path) -> bool:
 
     if name == "uzel":
         if not _is_uzel_payload_alive(content):
-            log.warning("%s: подписка EXPIRED или заглушка — обновляем", name)
+            log.warning("%s: локальный файл EXPIRED или заглушка — обновляем", name)
             return False
+
+        first_url = next(
+            (line.strip() for line in content.splitlines() if line.strip().startswith("http")),
+            None,
+        )
+        if first_url:
+            try:
+                with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+                    r = client.get(first_url)
+                    if r.status_code >= 400 or not _is_uzel_payload_alive(r.text):
+                        log.warning("%s: ответ по URL протух или заглушка — обновляем", name)
+                        return False
+            except Exception as exc:
+                log.warning("%s: ошибка проверки URL (%s) — обновляем", name, exc)
+                return False
+
         log.info("%s: подписка живая — оставляем", name)
         return True
 
@@ -139,16 +160,23 @@ def refresh_uzel() -> None:
 
 
 def refresh_gayka() -> None:
+    if not GAYKA_ENABLED:
+        log.info("→ Гайка VPN пропущена (GAYKA_ENABLED=false — нет не-disposable почты)")
+        return
+
     target = SUBS_DIR / "gayka.txt"
     log.info("→ Обновляем Гайка VPN (gayka.me)")
     mail = get_mail_client(TEMP_MAIL_BACKEND)
     try:
         email = mail.create()
         log.info("Temp email: %s", email)
+        if email.endswith("@guerrillamailblock.com") or email.endswith("@guerrillamail.com"):
+            log.warning("Гайка VPN блокирует домены Guerrilla Mail — пропускаем ожидание")
+            return
 
         link = mail.wait_link(timeout=60, poll=5)
         if not link:
-            log.error("Не пришла ссылка подтверждения для Гайка VPN (возможен блок disposable email)")
+            log.error("Не пришла ссылка подтверждения для Гайка VPN")
             return
 
         with httpx.Client(timeout=25.0, follow_redirects=True) as client:
@@ -159,10 +187,6 @@ def refresh_gayka() -> None:
                 target.write_text(text + "\n", encoding="utf-8")
                 log.info("Подписка gayka обновлена → subs/gayka.txt")
     except Exception as exc:
-        msg = str(exc)
-        if "Disposable email addresses are not allowed" in msg:
-            log.warning("Гайка VPN отклонила временный домен — пропускаем без ожидания")
-            return
         log.error("Ошибка Gayka: %s", exc)
     finally:
         mail.close()
