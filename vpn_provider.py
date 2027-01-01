@@ -5,7 +5,6 @@ from playwright.sync_api import sync_playwright
 
 log = logging.getLogger(__name__)
 
-# Берём ссылку подписки целиком и аккуратно срезаем хвостовые кавычки/скобки/HTML-мусор
 SUB_RE = re.compile(r'https?://sub\.chik-chirikvpn\.com/[A-Za-z0-9_\-./?=&%]+')
 TRAILING_JUNK_RE = re.compile(r'["\'<>\\)\]},;]+$')
 
@@ -240,7 +239,6 @@ class VPNProvider:
                 if key:
                     return key
 
-                # Закрываем боковое окно и пробуем открыть экран с «Подключить VPN»
                 if attempt in (1, 5, 9):
                     try:
                         self._page.evaluate("""() => {
