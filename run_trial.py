@@ -264,6 +264,17 @@ def refresh_uzel() -> bool:
 def refresh_gayka() -> bool:
     log.info("→ Обновляем Гайка VPN (gayka.me)")
     mail = get_mail_client(TEMP_MAIL_BACKEND)
+    if not hasattr(mail, "wait_link"):
+        log.warning(
+            "  Gayka пропущен: текущий temp_mail (%s) не умеет ждать ссылку подтверждения (wait_link)",
+            TEMP_MAIL_BACKEND,
+        )
+        try:
+            mail.close()
+        except Exception:
+            pass
+        return False
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context()
@@ -283,18 +294,10 @@ def refresh_gayka() -> bool:
             page.get_by_role("button", name=re.compile("Зарегистрироваться", re.I)).click()
             page.wait_for_timeout(3000)
 
-            verify_url = None
-            if hasattr(mail, "wait_link"):
-                verify_url = mail.wait_link(
-                    pattern=r"https://app\.gayka\.me/verify-email\?token=[A-Za-z0-9]+",
-                    timeout=180,
-                )
-            else:
-                msg = mail.wait_code(timeout=180)
-                m = re.search(r"https://app\.gayka\.me/verify-email\?token=[A-Za-z0-9]+", str(msg))
-                if m:
-                    verify_url = m.group(0)
-
+            verify_url = mail.wait_link(
+                pattern=r"https://app\.gayka\.me/verify-email\?token=[A-Za-z0-9]+",
+                timeout=180,
+            )
             if not verify_url:
                 page.screenshot(path="debug_gayka_mail.png", full_page=True)
                 log.error("  Не пришла ссылка подтверждения для Гайка VPN")
