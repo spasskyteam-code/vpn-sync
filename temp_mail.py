@@ -13,47 +13,92 @@ class MailTMClient:
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                               "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/122.0.0.0 Safari/537.36"
+                              "Chrome/122.0.0.0 Safari/537.36",
+                "Accept": "application/json, application/ld+json, */*",
             },
         )
         self.email = None
         self.password = None
         self.token = None
+        self._fallback = None
+
+    def _extract_domains(self, payload) -> list[str]:
+        items = []
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            for key in ("hydra:member", "member", "domains", "data", "items"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    items = val
+                    break
+
+        domains = []
+        for item in items:
+            if isinstance(item, str):
+                dom = item.strip()
+                if dom:
+                    domains.append(dom)
+                continue
+            if not isinstance(item, dict):
+                continue
+            dom = (item.get("domain") or item.get("name") or "").strip()
+            if not dom:
+                continue
+            active = item.get("isActive")
+            if active is None:
+                active = item.get("active", True)
+            if bool(active):
+                domains.append(dom)
+        return domains
 
     def create(self) -> str:
-        r = self.client.get(f"{self.BASE}/domains")
-        r.raise_for_status()
-        domains = r.json()
-        if isinstance(domains, dict):
-            domains = domains.get("hydra:member", [])
-        domain = None
-        for d in domains:
-            if d.get("isActive", True) and d.get("domain"):
-                domain = d["domain"]
-                break
-        if not domain:
-            raise RuntimeError("Mail.tm: нет активных доменов")
+        domains = []
+        try:
+            r = self.client.get(f"{self.BASE}/domains")
+            r.raise_for_status()
+            domains = self._extract_domains(r.json())
+        except Exception:
+            domains = []
 
-        rand_part = f"vpn{int(time.time())}{os_rand_suffix()}"
-        self.email = f"{rand_part}@{domain}"
-        self.password = f"Pwd_{int(time.time())}_Ok!"
+        if not domains:
+            self._fallback = GuerrillaMail()
+            self.email = self._fallback.create()
+            return self.email
 
-        r_acc = self.client.post(
-            f"{self.BASE}/accounts",
-            json={"address": self.email, "password": self.password},
-        )
-        r_acc.raise_for_status()
+        for domain in domains:
+            rand_part = f"vpn{int(time.time())}{os_rand_suffix()}"
+            candidate = f"{rand_part}@{domain}"
+            password = f"Pwd_{int(time.time())}_Ok!"
+            try:
+                r_acc = self.client.post(
+                    f"{self.BASE}/accounts",
+                    json={"address": candidate, "password": password},
+                )
+                r_acc.raise_for_status()
 
-        r_tok = self.client.post(
-            f"{self.BASE}/token",
-            json={"address": self.email, "password": self.password},
-        )
-        r_tok.raise_for_status()
-        self.token = r_tok.json()["token"]
-        self.client.headers["Authorization"] = f"Bearer {self.token}"
+                r_tok = self.client.post(
+                    f"{self.BASE}/token",
+                    json={"address": candidate, "password": password},
+                )
+                r_tok.raise_for_status()
+                self.token = r_tok.json()["token"]
+                self.email = candidate
+                self.password = password
+                self.client.headers["Authorization"] = f"Bearer {self.token}"
+                return self.email
+            except Exception:
+                continue
+
+        self._fallback = GuerrillaMail()
+        self.email = self._fallback.create()
         return self.email
 
     def _iter_messages(self, timeout=180, poll=5):
+        if self._fallback is not None:
+            yield from self._fallback._iter_messages(timeout=timeout, poll=poll)
+            return
+
         deadline = time.time() + timeout
         seen_ids = set()
         while time.time() < deadline:
@@ -85,6 +130,8 @@ class MailTMClient:
             time.sleep(poll)
 
     def wait_code(self, timeout=180, poll=5) -> str:
+        if self._fallback is not None:
+            return self._fallback.wait_code(timeout=timeout, poll=poll)
         for _body, text in self._iter_messages(timeout=timeout, poll=poll):
             match = re.search(r"(?<!\d)(\d{4,6})(?!\d)", text)
             if match:
@@ -97,6 +144,8 @@ class MailTMClient:
         timeout=180,
         poll=5,
     ):
+        if self._fallback is not None:
+            return self._fallback.wait_link(pattern=pattern, timeout=timeout, poll=poll)
         regex = re.compile(pattern)
         for body, text in self._iter_messages(timeout=timeout, poll=poll):
             raw = html_lib.unescape(body.replace("\\/", "/"))
@@ -107,7 +156,11 @@ class MailTMClient:
         return None
 
     def close(self):
-        self.client.close()
+        try:
+            self.client.close()
+        finally:
+            if self._fallback is not None:
+                self._fallback.close()
 
 
 class GuerrillaMail:
