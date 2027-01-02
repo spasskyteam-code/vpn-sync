@@ -1,6 +1,10 @@
+import os
 import re
 import time
+import imaplib
 import html as html_lib
+import email as email_lib
+from email.header import decode_header
 import httpx
 
 
@@ -252,13 +256,131 @@ class GuerrillaMail:
         self.client.close()
 
 
+class IMAPMailClient:
+    """Клиент для не-disposable ящика через IMAP (GitHub Secrets)."""
+
+    def __init__(self):
+        self.host = (os.getenv("IMAP_HOST") or "").strip()
+        self.port = int((os.getenv("IMAP_PORT") or "993").strip())
+        self.user = (os.getenv("IMAP_USER") or "").strip()
+        self.password = (os.getenv("IMAP_PASS") or "").strip()
+        self.mailbox = (os.getenv("IMAP_MAILBOX") or "INBOX").strip()
+        self.email = self.user
+        self._conn = None
+
+    def create(self) -> str:
+        if not (self.host and self.user and self.password):
+            raise RuntimeError("Не заданы IMAP_HOST / IMAP_USER / IMAP_PASS в GitHub Secrets")
+        self._conn = imaplib.IMAP4_SSL(self.host, self.port)
+        self._conn.login(self.user, self.password)
+        self._conn.select(self.mailbox)
+        return self.email
+
+    def _extract_bodies(self, msg) -> tuple[str, str]:
+        html_parts = []
+        text_parts = []
+        if msg.is_multipart():
+            for part in msg.walk():
+                ctype = (part.get_content_type() or "").lower()
+                disp = (part.get("Content-Disposition") or "").lower()
+                if "attachment" in disp:
+                    continue
+                payload = part.get_payload(decode=True)
+                if not payload:
+                    continue
+                charset = part.get_content_charset() or "utf-8"
+                decoded = payload.decode(charset, errors="replace")
+                if ctype == "text/html":
+                    html_parts.append(decoded)
+                elif ctype == "text/plain":
+                    text_parts.append(decoded)
+        else:
+            payload = msg.get_payload(decode=True)
+            if payload:
+                charset = msg.get_content_charset() or "utf-8"
+                decoded = payload.decode(charset, errors="replace")
+                if (msg.get_content_type() or "").lower() == "text/html":
+                    html_parts.append(decoded)
+                else:
+                    text_parts.append(decoded)
+
+        body = "\n".join(html_parts) or "\n".join(text_parts)
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", body))
+        return body, text
+
+    def _iter_messages(self, timeout=180, poll=5):
+        if self._conn is None:
+            self.create()
+        deadline = time.time() + timeout
+        seen_uids = set()
+        while time.time() < deadline:
+            try:
+                self._conn.select(self.mailbox)
+                typ, data = self._conn.uid("search", None, "ALL")
+                if typ == "OK" and data and data[0]:
+                    uids = data[0].split()[-20:]
+                    for uid in reversed(uids):
+                        if uid in seen_uids:
+                            continue
+                        typ_f, msg_data = self._conn.uid("fetch", uid, "(RFC822)")
+                        if typ_f != "OK" or not msg_data or not msg_data[0]:
+                            continue
+                        raw_bytes = msg_data[0][1]
+                        msg = email_lib.message_from_bytes(raw_bytes)
+                        subj_raw = msg.get("Subject", "")
+                        parts = decode_header(subj_raw)
+                        subject = "".join(
+                            (p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else p)
+                            for p, enc in parts
+                        )
+                        seen_uids.add(uid)
+                        body, text = self._extract_bodies(msg)
+                        yield f"{subject}\n{body}", f"{subject}\n{text}"
+            except Exception:
+                pass
+            time.sleep(poll)
+
+    def wait_code(self, timeout=180, poll=5) -> str:
+        for _body, text in self._iter_messages(timeout=timeout, poll=poll):
+            match = re.search(r"(?<!\d)(\d{4,6})(?!\d)", text)
+            if match:
+                return match.group(1)
+        raise TimeoutError("Код не пришёл по IMAP")
+
+    def wait_link(
+        self,
+        pattern=r"https?://app\.gayka\.me/verify-email\?token=[A-Za-z0-9_\-]+",
+        timeout=180,
+        poll=5,
+    ):
+        regex = re.compile(pattern)
+        for body, text in self._iter_messages(timeout=timeout, poll=poll):
+            raw = html_lib.unescape(body.replace("\\/", "/"))
+            for blob in (raw, text):
+                match = regex.search(blob)
+                if match:
+                    return match.group(0)
+        return None
+
+    def close(self):
+        if self._conn is not None:
+            try:
+                self._conn.logout()
+            except Exception:
+                pass
+            self._conn = None
+
+
 def os_rand_suffix() -> str:
     return str(int((time.time() * 1000) % 100000))
 
 
 def get_mail_client(backend: str):
+    backend = (backend or "").strip().lower()
     if backend in ("mailtm", "mail.tm"):
         return MailTMClient()
     if backend in ("guerrilla", "guerrillamail"):
         return GuerrillaMail()
+    if backend in ("imap", "email"):
+        return IMAPMailClient()
     raise ValueError(f"Неизвестный backend: {backend}")
