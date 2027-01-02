@@ -282,6 +282,11 @@ class VPNProvider:
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
             f.write(html_dump)
 
+        try:
+            log.error("Chik cabinet URL: %s | title: %s", self._page.url, self._page.title())
+        except Exception:
+            pass
+
         snippets = re.findall(r'.{0,60}sub\.chik-chirikvpn\.com.{0,60}', html_dump)
         if snippets:
             log.info("Найдены фрагменты с sub.chik-chirikvpn.com: %s", snippets[:5])
