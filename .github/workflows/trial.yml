@@ -21,7 +21,7 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -57,3 +57,4 @@ jobs:
         with:
           name: debug
           path: debug_*
+          if-no-files-found: ignore
