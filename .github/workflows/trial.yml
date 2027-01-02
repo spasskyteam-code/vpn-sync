@@ -32,8 +32,15 @@ jobs:
 
       - name: Run trials
         env:
-          TEMP_MAIL_BACKEND: mailtm
+          TEMP_MAIL_BACKEND: ${{ vars.TEMP_MAIL_BACKEND || 'mailtm' }}
           FORCE_REFRESH: ${{ github.event.inputs.force || 'false' }}
+          GAYKA_ENABLED: ${{ vars.GAYKA_ENABLED || 'false' }}
+          UZEL_SUB_URL: ${{ secrets.UZEL_SUB_URL }}
+          IMAP_HOST: ${{ secrets.IMAP_HOST }}
+          IMAP_PORT: ${{ secrets.IMAP_PORT || '993' }}
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASS: ${{ secrets.IMAP_PASS }}
+          IMAP_MAILBOX: ${{ secrets.IMAP_MAILBOX || 'INBOX' }}
         run: python run_trial.py
 
       - name: Commit
